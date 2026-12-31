@@ -2,7 +2,7 @@ from setuptools import setup, find_packages
 
 setup(
     name="pilotgm",
-    version="0.1.1", 
+    version="0.1.2", 
     author="Mehdi Joodaki",
     author_email="judakimehdi@gmail.com",
     url="https://github.com/CostaLab/PILOT-GM-VAE",

@@ -408,8 +408,8 @@ def compute_distance(k, l, m_s, m_t, C_s, C_t, covariance_type, log=False,epsilo
 
     if covariance_type == 'diag': 
         
-        Cs_k = np.diag(C_s[k, :][k])   # Convert diagonal elements into a diagonal covariance matrix
-        Ct_l = np.diag(C_t[l, :][l])  # Convert diagonal elements into a diagonal covariance matrix
+        Cs_k = C_s[k]  # Already stored as a (dim, dim) diagonal matrix
+        Ct_l = C_t[l]
          
     else:
         # Full covariance case
@@ -759,13 +759,32 @@ def gaussian_mixture_vae_representation(adata, num_components=5,patience=10,samp
     input_dim = pca_data.shape[1]
     sources = df['sampleID'].unique()
 
-    cluster_assignments=adata.obs['component_assignment'] 
-    weights=adata.obsm['weights']
+    cluster_assignments = np.asarray(adata.obs['component_assignment']).astype(int)
+    labels = np.unique(cluster_assignments)  # the labels that really exist, e.g. 1..k
+    num_components = len(labels)
+
+    def _covariance(x):
+        if covariance_type == 'full':
+            return np.cov(x, rowvar=False)
+        return np.diag(np.var(x, axis=0))
+
+    # Mean and covariance of each component over all samples, used as a fallback
+    # when a sample has too few cells in a component
+    min_cells = 3
+    pooled_means = np.zeros((num_components, input_dim))
+    pooled_covariances = np.zeros((num_components, input_dim, input_dim))
+    all_assignments = cluster_assignments[df.index.to_numpy()]
+    for c, label in enumerate(labels):
+        pooled_data = pca_data[all_assignments == label]
+        if len(pooled_data) > 0:
+            pooled_means[c] = pooled_data.mean(axis=0)
+        if len(pooled_data) > 1:
+            pooled_covariances[c] = _covariance(pooled_data)
+
     params = {}
     for source in sources:
         data = df[df['sampleID'] == source]
         data_values = data.drop(['sampleID'], axis=1).values
-        data_tensor_source = torch.tensor(data_values, dtype=torch.float32)
 
         # Get indices as a list for proper indexing
         source_indices = data.index.tolist()
@@ -779,25 +798,25 @@ def gaussian_mixture_vae_representation(adata, num_components=5,patience=10,samp
             means = np.zeros((num_components, input_dim))
             covariances = np.zeros((num_components, input_dim, input_dim))
 
-            # Calculate means and covariances for each component
-            for k in range(num_components):
-                # Get the indices of the cells assigned to component k
-                indices = component_assignments == k
-                assigned_data = data_tensor_source[indices]
+            # Calculate means, covariances and weights for each component.
+            # All three use the same labels, so they always describe the same component.
+            counts = np.zeros(num_components)
+            for c, label in enumerate(labels):
+                assigned_data = data_values[component_assignments == label]
+                counts[c] = len(assigned_data)
 
-                if assigned_data.size(0) > 0:  # Ensure there are assigned points
-                    means[k] = assigned_data.mean(dim=0).detach().numpy()
-                    if covariance_type=='full':
-                        covariances[k] = np.cov(assigned_data.numpy(), rowvar=False)
-                    else:
+                if len(assigned_data) > 0:
+                    means[c] = assigned_data.mean(axis=0)
+                else:
+                    means[c] = pooled_means[c]
 
-                        covariances[k] = np.var(assigned_data.numpy(), axis=0)
-                        covariances[k] = np.diag(covariances[k])
+                if len(assigned_data) >= min_cells:
+                    covariances[c] = _covariance(assigned_data)
+                else:
+                    covariances[c] = pooled_covariances[c]
 
-            # Mixing weights (proportions) for this sample
-            weights_sample = weights[source_indices].mean(axis=0)
-
-           # weights_sample = weights[source_indices].mean(dim=0).detach().numpy()
+            # Mixing weights: share of this sample's cells in each component
+            weights_sample = counts / counts.sum()
 
             params[source] = {
                 'means': means,

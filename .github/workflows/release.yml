@@ -1,0 +1,93 @@
+name: Release
+
+# Runs on every push to main (for example, a merged pull request).
+# It publishes only when the version in setup.py is not on PyPI yet.
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      is_new: ${{ steps.version.outputs.is_new }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: version
+        run: |
+          version=$(sed -nE 's/^[[:space:]]*version="([^"]+)".*/\1/p' setup.py)
+          if [ -z "$version" ]; then
+            echo "No version found in setup.py"
+            exit 1
+          fi
+          status=$(curl -s -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/pilotgm/$version/json")
+          case "$status" in
+            200) is_new=false ;;
+            404) is_new=true ;;
+            *) echo "PyPI answered $status"; exit 1 ;;
+          esac
+          echo "version $version, new on PyPI: $is_new"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "is_new=$is_new" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.is_new == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Test
+        run: |
+          pip install . pytest
+          python -m pytest tests/ -q
+      - name: Build
+        # Not into dist/: the repository keeps old release files there
+        run: |
+          pip install build twine
+          python -m build --outdir release-files
+          python -m twine check release-files/*
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-files
+          path: release-files/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write # lets PyPI verify this workflow, so no token is stored
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-files
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  github-release:
+    needs: [check, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-files
+          path: dist/
+      - name: Create the GitHub release and its tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ needs.check.outputs.version }}
+        run: gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG" --generate-notes
